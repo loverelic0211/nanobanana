@@ -29,6 +29,98 @@ async function callOpenRouter(messages: any[], apiKey: string): Promise<{ type: 
     return { type: 'text', content: "[模型没有返回有效内容]" };
 }
 
+type OpenAIVideoResult = {
+    videoUrl: string;
+};
+
+const OPENAI_VIDEO_MODEL = "sora-2";
+const OPENAI_VIDEO_ENDPOINT = "https://api.openai.com/v1/videos/generations";
+
+function normalizeImageInput(image: string): string {
+    if (!image) {
+        throw new Error("Image input is empty.");
+    }
+    if (image.startsWith("data:image/")) {
+        return image;
+    }
+    return `data:image/png;base64,${image}`;
+}
+
+async function pollOpenAIVideoResult(id: string, apiKey: string): Promise<OpenAIVideoResult> {
+    const pollEndpoint = `https://api.openai.com/v1/videos/generations/${id}`;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const pollResponse = await fetch(pollEndpoint, {
+            headers: { "Authorization": `Bearer ${apiKey}` }
+        });
+        if (!pollResponse.ok) {
+            const errorBody = await pollResponse.text();
+            throw new Error(`OpenAI 视频轮询失败: ${errorBody}`);
+        }
+        const pollData = await pollResponse.json();
+        const status = pollData.status || pollData.state;
+        if (status === "succeeded" || status === "completed") {
+            const outputUrl = pollData.output?.[0]?.url
+                || pollData.output?.[0]?.video_url
+                || pollData.data?.[0]?.url
+                || pollData.data?.[0]?.video_url;
+            const outputBase64 = pollData.output?.[0]?.b64_json || pollData.data?.[0]?.b64_json;
+            if (outputUrl) {
+                return { videoUrl: outputUrl };
+            }
+            if (outputBase64) {
+                return { videoUrl: `data:video/mp4;base64,${outputBase64}` };
+            }
+            throw new Error("OpenAI 视频生成成功，但响应中未找到视频内容。");
+        }
+        if (status === "failed" || status === "error") {
+            throw new Error(pollData.error?.message || "OpenAI 视频生成失败。");
+        }
+    }
+    throw new Error("OpenAI 视频生成超时，请稍后重试。");
+}
+
+async function callOpenAIVideo(prompt: string, image: string, apiKey: string): Promise<OpenAIVideoResult> {
+    if (!apiKey) {
+        throw new Error("OpenAI API key is missing.");
+    }
+    const normalizedImage = normalizeImageInput(image);
+    const openaiPayload = {
+        model: OPENAI_VIDEO_MODEL,
+        prompt,
+        input_image: normalizedImage
+    };
+    console.log("Sending payload to OpenAI:", JSON.stringify(openaiPayload, null, 2));
+    const apiResponse = await fetch(OPENAI_VIDEO_ENDPOINT, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify(openaiPayload)
+    });
+    if (!apiResponse.ok) {
+        const errorBody = await apiResponse.text();
+        throw new Error(`OpenAI 视频生成失败: ${errorBody}`);
+    }
+    const responseData = await apiResponse.json();
+    console.log("OpenAI Response:", JSON.stringify(responseData, null, 2));
+    const directUrl = responseData.output?.[0]?.url
+        || responseData.output?.[0]?.video_url
+        || responseData.data?.[0]?.url
+        || responseData.data?.[0]?.video_url
+        || responseData.video_url;
+    const directBase64 = responseData.output?.[0]?.b64_json
+        || responseData.data?.[0]?.b64_json;
+    if (directUrl) {
+        return { videoUrl: directUrl };
+    }
+    if (directBase64) {
+        return { videoUrl: `data:video/mp4;base64,${directBase64}` };
+    }
+    if (responseData.id) {
+        return await pollOpenAIVideoResult(responseData.id, apiKey);
+    }
+    throw new Error("OpenAI 未返回可用的视频结果。");
+}
+
 // --- 主服务逻辑 ---
 serve(async (req) => {
     const pathname = new URL(req.url).pathname;
@@ -37,7 +129,7 @@ serve(async (req) => {
 
     // --- 新增路由: 检查 API Key 是否已在环境变量中设置 ---
     if (pathname === "/api/key-status") {
-        const isSet = !!Deno.env.get("OPENROUTER_API_KEY");
+        const isSet = !!Deno.env.get("OPENAI_API_KEY");
         return new Response(JSON.stringify({ isSet }), {
             headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
         });
@@ -134,32 +226,17 @@ serve(async (req) => {
     if (pathname === "/generate") {
         try {
             const { prompt, images, apikey } = await req.json();
-            const openrouterApiKey = apikey || Deno.env.get("OPENROUTER_API_KEY");
-            if (!openrouterApiKey) { return new Response(JSON.stringify({ error: "OpenRouter API key is not set." }), { status: 500 }); }
-            if (!prompt || !images || !images.length) { return new Response(JSON.stringify({ error: "Prompt and images are required." }), { status: 400 }); }
-            
-            const webUiMessages = [ { role: "user", content: [ {type: "text", text: prompt}, ...images.map(img => ({type: "image_url", image_url: {url: img}})) ] } ];
-            
-            const result = await callOpenRouter(webUiMessages, openrouterApiKey);
-    
-            // --- 这里是修改的关键 ---
-            if (result.type === 'image') {
-                // 成功：返回图片 URL
-                return new Response(JSON.stringify({ imageUrl: result.content }), { 
-                    headers: { "Content-Type": "application/json" } 
-                });
-            } else {
-                // 失败但可重试：模型返回了文本，告知前端需要重试
-                console.log(`Model returned text, signaling retry. Content: "${result.content}"`);
-                return new Response(JSON.stringify({ 
-                    retry: true, 
-                    message: `模型返回了文本: ${result.content}` 
-                }), { 
-                    status: 200, // 仍然是 200 OK，但负载内容不同
-                    headers: { "Content-Type": "application/json" } 
-                });
+            const openaiApiKey = apikey || Deno.env.get("OPENAI_API_KEY");
+            if (!openaiApiKey) {
+                return new Response(JSON.stringify({ error: "OpenAI API key is not set." }), { status: 500 });
             }
-            
+            if (!prompt || !images || !images.length) {
+                return new Response(JSON.stringify({ error: "Prompt and image are required." }), { status: 400 });
+            }
+            const result = await callOpenAIVideo(prompt, images[0], openaiApiKey);
+            return new Response(JSON.stringify({ videoUrl: result.videoUrl }), {
+                headers: { "Content-Type": "application/json" }
+            });
         } catch (error) {
             console.error("Error handling /generate request:", error);
             // 硬错误：直接返回错误信息给前端，不可重试
