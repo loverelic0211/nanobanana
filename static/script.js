@@ -9,7 +9,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const generateBtn = document.getElementById('generate-btn');
     const btnText = generateBtn.querySelector('.btn-text');
     const spinner = generateBtn.querySelector('.spinner');
-    const resultContainer = document.getElementById('result-image-container');
+    const resultContainer = document.getElementById('result-media-container');
     const apiKeySection = document.querySelector('.api-key-section');
 
     let selectedFiles = [];
@@ -46,12 +46,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         handleFiles(files);
     });
     function handleFiles(files) {
-        files.forEach(file => {
-            if (!selectedFiles.some(f => f.name === file.name)) {
-                selectedFiles.push(file);
-                createThumbnail(file);
-            }
-        });
+        const [file] = files;
+        if (!file) {
+            return;
+        }
+        selectedFiles = [file];
+        thumbnailsContainer.innerHTML = '';
+        createThumbnail(file);
     }
     function createThumbnail(file) {
         const reader = new FileReader();
@@ -75,10 +76,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         reader.readAsDataURL(file);
     }
 
-    // --- 核心修改区域：增加了重试逻辑 ---
     generateBtn.addEventListener('click', async () => {
         if (apiKeySection.style.display !== 'none' && !apiKeyInput.value.trim()) {
-            alert('请输入 OpenRouter API 密钥');
+            alert('请输入 OpenAI API 密钥');
             return;
         }
         if (selectedFiles.length === 0) {
@@ -91,71 +91,31 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         setLoading(true);
-        
-        const maxRetries = 3;
-        let lastError = '未知错误';
-
         try {
-            const base64Images = await Promise.all(selectedFiles.map(file => fileToBase64(file)));
-            
-            for (let attempt = 1; attempt <= maxRetries; attempt++) {
-                try {
-                    // 如果不是第一次尝试，显示重试信息
-                    if (attempt > 1) {
-                        updateResultStatus(`仅收到文本，正在重新请求... (第 ${attempt}/${maxRetries} 次)`);
-                        // 等待1秒再重试
-                        await new Promise(resolve => setTimeout(resolve, 1000));
-                    } else {
-                        updateResultStatus('正在请求模型...');
-                    }
+            updateResultStatus('正在请求模型生成视频...');
+            const base64Image = await fileToBase64(selectedFiles[0]);
+            const response = await fetch('/generate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    prompt: promptInput.value,
+                    images: [base64Image],
+                    apikey: apiKeyInput.value
+                })
+            });
 
-                    const response = await fetch('/generate', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            prompt: promptInput.value,
-                            images: base64Images,
-                            apikey: apiKeyInput.value
-                        })
-                    });
+            const data = await response.json();
 
-                    const data = await response.json();
-
-                    // 硬错误，直接抛出并终止循环
-                    if (data.error) {
-                        throw new Error(data.error);
-                    }
-
-                    // 成功，显示图片并跳出循环
-                    if (data.imageUrl) {
-                        displayResult(data.imageUrl);
-                        return; // 成功后直接退出函数
-                    }
-                    
-                    // 软错误（可重试），记录信息，循环将继续
-                    if (data.retry) {
-                        console.warn(`Attempt ${attempt} failed: ${data.message}`);
-                        lastError = `模型连续返回文本，最后一次信息: "${data.message}"`;
-                        continue; // 继续下一次循环
-                    }
-
-                    // 未知响应格式
-                    throw new Error('收到了未知的服务器响应');
-
-                } catch (error) {
-                    // 捕获 fetch 错误或硬错误
-                    console.error(`Attempt ${attempt} failed with error:`, error);
-                    lastError = error.message;
-                    // 如果是网络或严重错误，可能不需要继续重试
-                    if (attempt >= maxRetries) {
-                        throw new Error(lastError);
-                    }
-                }
+            if (data.error) {
+                throw new Error(data.error);
             }
 
-            // 如果循环结束还没有成功返回，则说明所有重试都失败了
-            throw new Error(`尝试 ${maxRetries} 次后仍无法生成图片。`);
+            if (data.videoUrl) {
+                displayResult(data.videoUrl);
+                return;
+            }
 
+            throw new Error('收到了未知的服务器响应');
         } catch (error) {
             // 最终的错误处理
             updateResultStatus(`生成失败: ${error.message}`);
@@ -164,7 +124,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             setLoading(false);
         }
     });
-    // --- 核心修改区域结束 ---
 
     function setLoading(isLoading) {
         generateBtn.disabled = isLoading;
@@ -186,12 +145,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         resultContainer.innerHTML = `<p>${text}</p>`;
     }
 
-    function displayResult(imageUrl) {
+    function displayResult(videoUrl) {
         resultContainer.innerHTML = '';
-        const img = document.createElement('img');
-        img.src = imageUrl;
-        img.alt = '生成的图片';
-        resultContainer.appendChild(img);
+        const video = document.createElement('video');
+        video.src = videoUrl;
+        video.controls = true;
+        video.playsInline = true;
+        video.loop = true;
+        resultContainer.appendChild(video);
     }
 });
 
